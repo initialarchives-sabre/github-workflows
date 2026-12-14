@@ -1,0 +1,166 @@
+name: Issue Release Label (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      dev_branch:
+        description: '開発用ブランチ名'
+        required: false
+        type: string
+        default: 'dev'
+      main_branch:
+        description: '本番用ブランチ名'
+        required: false
+        type: string
+        default: 'main'
+      dev_label:
+        description: 'dev反映時に付与するラベル名'
+        required: false
+        type: string
+        default: 'dev反映済'
+      released_label:
+        description: 'mainリリース時に付与するラベル名'
+        required: false
+        type: string
+        default: 'リリース済'
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  update-issue-labels:
+    # PR イベントかつマージ済みのときのみ実行する
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: dev反映済・リリース済ラベルの自動付与と付け替え
+        uses: actions/github-script@v7
+        env:
+          DEV_BRANCH: ${{ inputs.dev_branch }}
+          MAIN_BRANCH: ${{ inputs.main_branch }}
+          DEV_LABEL: ${{ inputs.dev_label }}
+          RELEASED_LABEL: ${{ inputs.released_label }}
+        with:
+          script: |
+            const DEV_BRANCH = process.env.DEV_BRANCH || 'dev';
+            const MAIN_BRANCH = process.env.MAIN_BRANCH || 'main';
+            const DEV_LABEL = process.env.DEV_LABEL || 'dev反映済';
+            const RELEASED_LABEL = process.env.RELEASED_LABEL || 'リリース済';
+
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const baseRef = pr.base.ref;
+
+            /**
+             * 対象リポジトリに必要なラベルが存在しない場合は自動作成する。
+             */
+            async function ensureLabel(name, color, description) {
+              try {
+                await github.rest.issues.createLabel({ owner, repo, name, color, description });
+                core.info(`ラベルを作成しました: ${name}`);
+              } catch (err) {
+                if (err.status !== 422) throw err;
+              }
+            }
+
+            /**
+             * テキストから Closes / Fixes / Resolves / refs に続く Issue 番号を抽出する。
+             */
+            function extractIssueNumbers(text) {
+              if (!text) return [];
+              const re = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\s*:?\s*#(\d+)/gi;
+              const nums = [];
+              let m;
+              while ((m = re.exec(text)) !== null) {
+                nums.push(Number(m[1]));
+              }
+              return nums;
+            }
+
+            /**
+             * PR 本文と PR 内コミットメッセージから関連する実在 Issue 番号を収集する。
+             */
+            async function collectReferencedIssues(pullNumber, body) {
+              const set = new Set(extractIssueNumbers(body));
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number: pullNumber,
+                per_page: 100,
+              });
+              for (const c of commits) {
+                for (const n of extractIssueNumbers(c.commit.message)) {
+                  set.add(n);
+                }
+              }
+
+              const validIssues = [];
+              for (const issueNumber of set) {
+                if (issueNumber === pullNumber) continue;
+                try {
+                  const { data } = await github.rest.issues.get({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                  });
+                  if (!data.pull_request) {
+                    validIssues.push(issueNumber);
+                  }
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+              return validIssues;
+            }
+
+            await ensureLabel(DEV_LABEL, '1D76DB', `${DEV_BRANCH}ブランチへマージ済み（本番未リリース）`);
+            await ensureLabel(RELEASED_LABEL, '0E8A16', `${MAIN_BRANCH}ブランチへマージ済み（本番リリース済み）`);
+
+            if (baseRef === DEV_BRANCH) {
+              const issueNumbers = await collectReferencedIssues(pr.number, pr.body);
+              core.info(`${DEV_BRANCH} マージ対象 Issue: ${issueNumbers.join(', ') || '(なし)'}`);
+              for (const issueNumber of issueNumbers) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [DEV_LABEL],
+                });
+              }
+            } else if (baseRef === MAIN_BRANCH) {
+              const devIssues = await github.paginate(github.rest.issues.listForRepo, {
+                owner,
+                repo,
+                state: 'all',
+                labels: DEV_LABEL,
+                per_page: 100,
+              });
+              const targetSet = new Set(
+                devIssues.filter((i) => !i.pull_request).map((i) => i.number),
+              );
+
+              // dev を経由せず直接 main にマージされた場合にも対応
+              const directIssues = await collectReferencedIssues(pr.number, pr.body);
+              for (const n of directIssues) targetSet.add(n);
+
+              core.info(`${MAIN_BRANCH} リリース対象 Issue: ${Array.from(targetSet).join(', ') || '(なし)'}`);
+              for (const issueNumber of targetSet) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [RELEASED_LABEL],
+                });
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    name: DEV_LABEL,
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+            }
