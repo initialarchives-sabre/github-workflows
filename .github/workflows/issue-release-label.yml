@@ -17,12 +17,12 @@ on:
         description: 'dev反映時に付与するラベル名'
         required: false
         type: string
-        default: 'dev反映済'
+        default: 'dev merged'
       released_label:
         description: 'mainリリース時に付与するラベル名'
         required: false
         type: string
-        default: 'リリース済'
+        default: 'released'
 
 permissions:
   issues: write
